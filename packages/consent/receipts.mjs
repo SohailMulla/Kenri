@@ -35,7 +35,17 @@ export async function generateReceiptKeyPair() {
   );
 }
 
+function assertReceiptPayload(payload) {
+  if (payload === undefined) {
+    throw new TypeError('A receipt payload is required');
+  }
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new TypeError('A receipt payload must be an object');
+  }
+}
+
 export async function signReceipt(privateKey, payload) {
+  assertReceiptPayload(payload);
   const canonical = canonicalJson(payload);
   const data = new TextEncoder().encode(canonical);
   const sig = await subtle().sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, data);
@@ -51,7 +61,9 @@ export async function verifyReceipt(publicKey, signedReceipt) {
     !signedReceipt ||
     typeof signedReceipt !== 'object' ||
     signedReceipt.alg !== 'ES256' ||
-    typeof signedReceipt.signature !== 'string'
+    typeof signedReceipt.signature !== 'string' ||
+    signedReceipt.payload === undefined ||
+    !STRICT_BASE64.test(signedReceipt.signature)
   ) {
     return false;
   }
