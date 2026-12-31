@@ -46,7 +46,7 @@ func TestRequestIDEchoLoggingAndWorkerForwarding(t *testing.T) {
 		workerReqID = r.Header.Get("X-Request-Id")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		_, _ = w.Write([]byte(`{"ok":true,"version":"0.2.0"}`))
 	}))
 	defer worker.Close()
 

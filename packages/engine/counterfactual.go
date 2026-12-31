@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 )
 
 const (
@@ -53,7 +54,7 @@ func computeHints(compiled *CompiledRulepack, in Inputs, asOf string) []Hint {
 	for _, spec := range mutable {
 		fieldThresholds := thresholds
 		if spec.Type == "int" || spec.Type == "money" || spec.Type == "decimal" {
-			fieldThresholds = collectFieldNumericThresholds(compiled, asOf, spec.ID)
+			fieldThresholds = collectFieldNumericThresholds(compiled, asOf, spec.ID, hintCurrency(spec, in))
 		}
 		candidatesByField[spec.ID] = buildHintCandidates(spec, in, fieldThresholds, dates)
 	}
@@ -196,7 +197,7 @@ func hintDependsOnField(n *exprNode, field string, derived map[string]*exprNode,
 
 // collectFieldNumericThresholds selects only predicates involving this input.
 // A global pool can crowd out a valid boundary before the 16-candidate limit.
-func collectFieldNumericThresholds(compiled *CompiledRulepack, asOf, field string) []Decimal {
+func collectFieldNumericThresholds(compiled *CompiledRulepack, asOf, field, currency string) []Decimal {
 	seen := make(map[string]Decimal)
 	add := func(d Decimal) {
 		d = d.Normalize()
@@ -205,6 +206,9 @@ func collectFieldNumericThresholds(compiled *CompiledRulepack, asOf, field strin
 	parameters := make(map[string]Decimal)
 	for _, p := range compiled.rp.Parameters {
 		if value, ok := resolveParameterValue(p, asOf); ok {
+			if m, ok := asMoney(value); ok && !strings.EqualFold(m.Currency, currency) {
+				continue
+			}
 			if d, ok := numericAsDecimal(value); ok {
 				parameters[p.ID] = d
 			}
@@ -317,6 +321,18 @@ func collectHintDates(compiled *CompiledRulepack, asOf string, thresholds []Deci
 	return out
 }
 
+// Preserve the original currency for typed inputs and use the declaration
+// when the field is missing. Untyped legacy amounts stay in minor units.
+func hintCurrency(spec InputSpec, in Inputs) string {
+	if spec.Type != "money" {
+		return ""
+	}
+	if m, ok := asMoney(in[spec.ID]); ok {
+		return m.Currency
+	}
+	return spec.Currency
+}
+
 func buildHintCandidates(spec InputSpec, in Inputs, thresholds []Decimal, dates []string) []hintCandidate {
 	var candidates []hintCandidate
 	switch spec.Type {
@@ -338,8 +354,9 @@ func buildHintCandidates(spec InputSpec, in Inputs, thresholds []Decimal, dates 
 			}
 		}
 	case "int", "money", "decimal":
+		currency := hintCurrency(spec, in)
 		for _, threshold := range thresholds {
-			atMost, atLeast, hasAtLeast, ok := thresholdCandidates(spec.Type, threshold)
+			atMost, atLeast, hasAtLeast, ok := thresholdCandidates(spec.Type, currency, threshold)
 			if !ok {
 				continue
 			}
@@ -366,7 +383,7 @@ func buildHintCandidates(spec InputSpec, in Inputs, thresholds []Decimal, dates 
 	return candidates
 }
 
-func thresholdCandidates(inputType string, threshold Decimal) (atMost any, atLeast any, hasAtLeast bool, ok bool) {
+func thresholdCandidates(inputType, currency string, threshold Decimal) (atMost any, atLeast any, hasAtLeast bool, ok bool) {
 	threshold = threshold.Normalize()
 	if inputType == "decimal" {
 		atMost = decimalHintValue(threshold)
@@ -375,7 +392,7 @@ func thresholdCandidates(inputType string, threshold Decimal) (atMost any, atLea
 		if !nOK {
 			return nil, nil, false, false
 		}
-		atMost = n
+		atMost = hintAmount(n, currency)
 	}
 	next, err := nextAbove(threshold)
 	if err != nil {
@@ -389,7 +406,14 @@ func thresholdCandidates(inputType string, threshold Decimal) (atMost any, atLea
 	if !nOK {
 		return atMost, nil, false, true
 	}
-	return atMost, n, true, true
+	return atMost, hintAmount(n, currency), true, true
+}
+
+func hintAmount(n int64, currency string) any {
+	if currency != "" {
+		return Money{Amount: n, Currency: currency}
+	}
+	return n
 }
 
 func decimalHintValue(d Decimal) any {
@@ -570,6 +594,9 @@ func hintDistance(spec InputSpec, current, candidate any) hintDistanceValue {
 		}
 		return hintDistanceValue{value: decimalFromInt(1)}
 	default:
+		if !compatibleHintUnits(current, candidate) {
+			return hintDistanceValue{overflow: true}
+		}
 		cur, cok := numericAsDecimal(current)
 		next, nok := numericAsDecimal(candidate)
 		if !cok || !nok {
@@ -622,7 +649,21 @@ func cloneInputs(in Inputs) Inputs {
 	return cloned
 }
 
+// Check units before converting monetary amounts to decimals for ranking.
+func compatibleHintUnits(a, b any) bool {
+	x, xok := asMoney(a)
+	y, yok := asMoney(b)
+	if !xok || !yok {
+		return xok == yok
+	}
+	_, err := CompareMoney(x, y)
+	return err == nil
+}
+
 func currentEquals(current, candidate any) bool {
+	if !compatibleHintUnits(current, candidate) {
+		return false
+	}
 	if current == nil {
 		return false
 	}
@@ -638,6 +679,9 @@ func currentEquals(current, candidate any) bool {
 }
 
 func numericAsDecimal(v any) (Decimal, bool) {
+	if m, ok := asMoney(v); ok {
+		return decimalFromInt(m.Amount), true
+	}
 	if d, ok := toDecimal(v); ok {
 		return d, true
 	}

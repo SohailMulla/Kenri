@@ -44,7 +44,7 @@ try {
   run(process.execPath, ["scripts/check-i18n.mjs"]);
   readFileSync(new URL("../apps/api/openapi.yaml", import.meta.url));
   run(process.execPath, [
-    "--test", "packages/consent/consent.test.mjs", "packages/packet/packet.test.mjs",
+    "--test", "packages/consent/consent.test.mjs", "packages/consent/sdjwt.test.mjs", "packages/packet/packet.test.mjs",
     "packages/sdk-ts/sdk.test.mjs", ".github/scripts/wocs-guard.test.js",
     ".github/scripts/workflows.test.js",
   ]);

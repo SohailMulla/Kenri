@@ -932,3 +932,40 @@ func TestStartReloadWatcherHandlesSignalAndShutdown(t *testing.T) {
 		t.Fatal("reload watcher did not exit on context cancellation")
 	}
 }
+
+// A caller that validated a version must not get a packet rendered from
+// another version of the same scheme.
+func TestRenderRejectsVersionMismatch(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "sample.json"), `{
+		"scheme_id": "in.example.merit-scholarship",
+		"version": "0.2.0",
+		"fields": {
+			"applicant_dob": { "from": "dob", "required": true }
+		}
+	}`)
+	mux := NewMux(root, testWorkerToken)
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/render", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+testWorkerToken)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post(`{"template":"sample.json","version":"0.2.0","data":{"dob":"2005-01-15"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("matching version: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	rec := post(`{"template":"sample.json","version":"0.1.0","data":{"dob":"2005-01-15"}}`)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "version_mismatch") {
+		t.Fatalf("mismatched version: expected 409 version_mismatch, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// No version means "whatever the template is", which is what the CLI does.
+	if rec := post(`{"template":"sample.json","data":{"dob":"2005-01-15"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("no version: expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

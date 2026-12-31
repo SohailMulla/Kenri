@@ -32,6 +32,10 @@ type EffectiveInterval struct {
 	To   *string `json:"to,omitempty" yaml:"to,omitempty"`
 }
 
+func (e EffectiveInterval) contains(asOf string) bool {
+	return e.From <= asOf && (e.To == nil || asOf <= *e.To)
+}
+
 // Criterion defines a single machine-checkable or authority-verified rule.
 type Criterion struct {
 	ID        string `json:"id" yaml:"id"`
@@ -92,6 +96,7 @@ type Rulepack struct {
 	Parameters    []ParameterSpec   `json:"parameters,omitempty" yaml:"parameters,omitempty"`
 	Derived       []DerivedSpec     `json:"derived,omitempty" yaml:"derived,omitempty"`
 	Criteria      []Criterion       `json:"criteria" yaml:"criteria"`
+	Interactions  []Interaction     `json:"interactions,omitempty" yaml:"interactions,omitempty"`
 }
 
 // Inputs maps input field IDs to typed values.

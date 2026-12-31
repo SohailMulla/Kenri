@@ -278,11 +278,16 @@ paths:
         422 unknown_scheme or unknown_version), validates explicit consent and
         request fields, then forwards packet rendering to the internal packet
         worker service and returns the rendered packet envelope. Returns 503
-        when the catalog is unavailable (`catalog_unavailable`) or the packet
-        worker is not configured or its request cannot be constructed
-        (`packet_service_unavailable`). Returns 502 (`packet_worker_error`) when
-        a configured worker is unreachable or fails, and 504 (`packet_timeout`)
-        on timeout. Redirects from the worker are not followed.
+        when the catalog is unavailable (`catalog_unavailable`), when the packet
+        worker is not configured or its request cannot be constructed, or when
+        the worker reports it is not ready (`packet_service_unavailable`).
+        Returns 502 (`packet_worker_error`) when a configured worker is
+        unreachable or fails, and 502 (`packet_version_mismatch`) when the worker
+        reports a version conflict or returns a packet rendered from another
+        scheme version than the one the request named. A worker that rejects the
+        request itself keeps its own status: 400 (`invalid_packet_request`) or
+        413 (`payload_too_large`). Returns 504 (`packet_timeout`) on timeout.
+        Redirects from the worker are not followed.
       requestBody:
         required: true
         content:
@@ -315,6 +320,8 @@ paths:
         "400":
           $ref: "#/components/responses/ErrorResponse"
         "404":
+          $ref: "#/components/responses/ErrorResponse"
+        "413":
           $ref: "#/components/responses/ErrorResponse"
         "415":
           $ref: "#/components/responses/ErrorResponse"

@@ -452,7 +452,8 @@ test('dual-slot vault v4 binds data AAD, validates DEK length, and stays compati
     data: { nonce: b64(dataNonce), ciphertext: b64(dataCt) },
     slots: { prf: { kdf: 'HKDF-SHA256-PRF', iterations: 0, salt: b64(salt), nonce: b64(wrapNonce), wrapped_dek: b64(wrappedDek) } },
   };
-  assert.deepEqual(await decryptVaultDualSlotWithPRF(prf, legacyV3), profile);
+  await assert.rejects(() => decryptVaultDualSlotWithPRF(prf, legacyV3), /allowLegacyV3/);
+  assert.deepEqual(await decryptVaultDualSlotWithPRF(prf, legacyV3, { allowLegacyV3: true }), profile);
 
   // A v4 envelope whose data.ciphertext was encrypted WITHOUT AAD must fail (proves AAD is enforced on v4).
   const wrapNonce4 = globalThis.crypto.getRandomValues(new Uint8Array(12));
@@ -598,4 +599,37 @@ test('receipt public key exports reject private, wrong-curve, wrong-algorithm an
     await assert.rejects(exportReceiptPublicKeySpki(bad), { name: 'TypeError', message: 'Expected an ECDSA P-256 public CryptoKey' });
     await assert.rejects(exportReceiptPublicKeyJwk(bad), { name: 'TypeError', message: 'Expected an ECDSA P-256 public CryptoKey' });
   }
+});
+
+// A receipt payload has to be there, and a signature has to be well-formed base64
+// before it is decoded: "undefined" used to be signed as the literal string.
+test('receipts reject a missing payload and a malformed signature', async () => {
+  const kp = await generateReceiptKeyPair();
+  await assert.rejects(() => signReceipt(kp.privateKey, undefined), TypeError);
+
+  const receipt = await signReceipt(kp.privateKey, { scheme: 'x', answer: 'yes' });
+  assert.equal(await verifyReceipt(kp.publicKey, receipt), true);
+
+  for (const signature of ['', 'not base64!', 'abc', receipt.signature + '===']) {
+    assert.equal(await verifyReceipt(kp.publicKey, { ...receipt, signature }), false, signature);
+  }
+  assert.equal(await verifyReceipt(kp.publicKey, { ...receipt, payload: undefined }), false);
+});
+
+// A malformed passphrase slot must fail before the 600k PBKDF2 rounds, not after.
+test('a bad passphrase slot is rejected before the key derivation', async () => {
+  const b64 = (bytes) => Buffer.from(bytes).toString('base64');
+  const envelope = {
+    version: VAULT_VERSION_DUAL_AAD,
+    data: { nonce: b64(new Uint8Array(12)), ciphertext: b64(new Uint8Array(16)) },
+    slots: { passphrase: { kdf: 'PBKDF2-HMAC-SHA256', iterations: 1, salt: b64(new Uint8Array(16)), nonce: b64(new Uint8Array(12)), wrapped_dek: b64(new Uint8Array(48)) } },
+  };
+  const started = Date.now();
+  await assert.rejects(() => decryptVaultDualSlotWithPassphrase('correct horse', envelope), /iterations/);
+  assert.ok(Date.now() - started < 1000, 'the slot was checked before deriving');
+
+  await assert.rejects(
+    () => decryptVaultDualSlotWithPassphrase('correct horse', { ...envelope, slots: { passphrase: { ...envelope.slots.passphrase, kdf: 'scrypt' } } }),
+    /Invalid vault key slot/,
+  );
 });

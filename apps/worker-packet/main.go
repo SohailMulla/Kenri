@@ -44,6 +44,7 @@ var (
 	errTemplateEscape      = errors.New("template path escapes jail")
 	errTemplateNotFound    = errors.New("template not found")
 	errMissingRequired     = errors.New("missing required template field")
+	errVersionMismatch     = errors.New("template version does not match the requested version")
 	errIndexNotReady       = errors.New("template index is not ready")
 )
 
@@ -64,6 +65,10 @@ type FormTemplate struct {
 type RenderRequest struct {
 	Template string         `json:"template"`
 	Data     map[string]any `json:"data"`
+	// Version is the scheme version the caller validated. When it is set, the
+	// template on disk has to be that same version, or the packet would be
+	// rendered from another version of the scheme.
+	Version string `json:"version,omitempty"`
 }
 
 // RenderResponse is the JSON packet returned after rendering a validated template.
@@ -451,6 +456,9 @@ func RenderWithIndex(idx *TemplateIndex, req RenderRequest) (RenderResponse, err
 	if err != nil {
 		return RenderResponse{}, err
 	}
+	if req.Version != "" && tpl.Version != req.Version {
+		return RenderResponse{}, fmt.Errorf("%w: template is %s", errVersionMismatch, tpl.Version)
+	}
 
 	rendered := make(map[string]any, len(tpl.Fields))
 	for fieldName, spec := range tpl.Fields {
@@ -654,6 +662,8 @@ func NewMuxWithConfig(cfg WorkerConfig) http.Handler {
 				writeError(w, http.StatusBadRequest, "invalid_template", "invalid template identifier")
 			case errors.Is(err, errMissingRequired):
 				writeError(w, http.StatusUnprocessableEntity, "missing_required_field", "required template field is missing")
+			case errors.Is(err, errVersionMismatch):
+				writeError(w, http.StatusConflict, "version_mismatch", "template version does not match the requested version")
 			case err.Error() == "data field is required":
 				writeError(w, http.StatusBadRequest, "missing_data", "data object is required")
 			default:

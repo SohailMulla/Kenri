@@ -34,6 +34,7 @@ const (
 	workerAuthEnvVar      = "WORKER_PACKET_AUTH_TOKEN"
 	workerURLEnvVar       = "PACKET_WORKER_URL"
 	workerTimeoutEnvVar   = "PACKET_WORKER_TIMEOUT"
+	workerVersionEnvVar   = "PACKET_WORKER_SEND_VERSION"
 	metricsAuthEnvVar     = "METRICS_AUTH_TOKEN"
 	metricsAddrEnvVar     = "METRICS_ADDR"
 	metricsDisabledEnvVar = "METRICS_DISABLED"
@@ -48,6 +49,10 @@ type PacketWorkerConfig struct {
 	AuthToken  string
 	Timeout    time.Duration
 	HTTPClient *http.Client
+	// SendVersion makes the API pin the scheme version in the worker payload. A
+	// worker built before the version field existed rejects unknown JSON fields,
+	// so this stays off until every worker has been upgraded.
+	SendVersion bool
 }
 
 // APIConfig groups optional dependencies for NewMuxWithConfig.
@@ -263,10 +268,17 @@ func workerConfigFromEnv() (PacketWorkerConfig, error) {
 		}
 		timeout = parsed
 	}
+	sendVersion := false
+	if raw := strings.TrimSpace(os.Getenv(workerVersionEnvVar)); raw != "" {
+		if parsed, err := strconv.ParseBool(raw); err == nil {
+			sendVersion = parsed
+		}
+	}
 	return PacketWorkerConfig{
-		URL:       strings.TrimRight(strings.TrimSpace(os.Getenv(workerURLEnvVar)), "/"),
-		AuthToken: strings.TrimSpace(os.Getenv(workerAuthEnvVar)),
-		Timeout:   timeout,
+		URL:         strings.TrimRight(strings.TrimSpace(os.Getenv(workerURLEnvVar)), "/"),
+		AuthToken:   strings.TrimSpace(os.Getenv(workerAuthEnvVar)),
+		Timeout:     timeout,
+		SendVersion: sendVersion,
 	}, nil
 }
 
@@ -330,6 +342,7 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 		workerTimeout = defaultWorkerTimeout
 	}
 	workerClient := packetWorkerClient(cfg.Worker.HTTPClient, workerTimeout)
+	workerSendVersion := cfg.Worker.SendVersion
 	catalogVersions := schemeVersionSet(catalog)
 	lookup := newCatalogLookup(catalog)
 
@@ -695,10 +708,16 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 		if inputs == nil {
 			inputs = engine.Inputs{}
 		}
-		upstreamPayload, err := json.Marshal(map[string]any{
+		upstreamRequest := map[string]any{
 			"template": schemeID + ".json",
 			"data":     inputs,
-		})
+		}
+		if workerSendVersion {
+			// The worker must render this version, not whichever one it has. Only
+			// sent once every worker in the fleet understands the field.
+			upstreamRequest["version"] = version
+		}
+		upstreamPayload, err := json.Marshal(upstreamRequest)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "packet_render_failed", "unable to prepare packet request")
 			return
@@ -750,6 +769,18 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 			case http.StatusUnprocessableEntity:
 				metrics.RecordPacketOutcome("error")
 				writeError(w, http.StatusUnprocessableEntity, "missing_required_field", "required packet field is missing")
+			case http.StatusBadRequest:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusBadRequest, "invalid_packet_request", "packet request was rejected")
+			case http.StatusRequestEntityTooLarge:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "packet request is too large")
+			case http.StatusConflict:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusBadGateway, "packet_version_mismatch", "packet service has a different version")
+			case http.StatusServiceUnavailable:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusServiceUnavailable, "packet_service_unavailable", "packet generation service is unavailable")
 			case http.StatusUnauthorized, http.StatusForbidden:
 				metrics.RecordPacketOutcome("error")
 				writeError(w, http.StatusBadGateway, "packet_worker_error", "packet generation service unavailable")
@@ -771,6 +802,13 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 			metrics.RecordPacketOutcome("error")
 			writeError(w, http.StatusBadGateway, "packet_worker_error", "invalid response from packet service")
 			return
+		}
+		if workerSendVersion {
+			if got, _ := rendered["version"].(string); got != version {
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusBadGateway, "packet_version_mismatch", "packet service returned a different version")
+				return
+			}
 		}
 		metrics.RecordPacketOutcome("ok")
 

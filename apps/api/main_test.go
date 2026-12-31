@@ -1008,3 +1008,112 @@ func TestPacketWorkerRedirectsAreNotFollowed(t *testing.T) {
 		t.Fatal("caller-supplied client was modified")
 	}
 }
+
+// The worker's own status codes must reach the caller instead of being
+// flattened into one 502, and a packet rendered from another version of the
+// scheme must never be returned as if it were the version that was validated.
+func TestPacketWorkerStatusAndVersion(t *testing.T) {
+	const secret = "shared-worker-secret"
+	const body = `{"scheme_id":"in.example.merit-scholarship","version":"0.2.0","as_of":"2026-12-10","consent":true,"inputs":{}}`
+
+	cases := []struct {
+		name         string
+		workerStatus int
+		workerBody   string
+		wantStatus   int
+		wantCode     string
+	}{
+		{"worker not ready", http.StatusServiceUnavailable, `{"error":{"code":"not_ready"}}`, http.StatusServiceUnavailable, "packet_service_unavailable"},
+		{"payload too large", http.StatusRequestEntityTooLarge, `{"error":{"code":"payload_too_large"}}`, http.StatusRequestEntityTooLarge, "payload_too_large"},
+		{"invalid request", http.StatusBadRequest, `{"error":{"code":"invalid_template"}}`, http.StatusBadRequest, "invalid_packet_request"},
+		{"worker version conflict", http.StatusConflict, `{"error":{"code":"version_mismatch"}}`, http.StatusBadGateway, "packet_version_mismatch"},
+		{"another version rendered", http.StatusOK, `{"version":"0.1.0","fields":{}}`, http.StatusBadGateway, "packet_version_mismatch"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.workerStatus)
+				_, _ = w.Write([]byte(tc.workerBody))
+			}))
+			defer worker.Close()
+			mux := NewMuxWithConfig(APIConfig{
+				CatalogRoot: "../../rulepacks",
+				Worker:      PacketWorkerConfig{URL: worker.URL, AuthToken: secret, SendVersion: true},
+			})
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, packetRequestJSON(body))
+			if rec.Code != tc.wantStatus || !strings.Contains(rec.Body.String(), tc.wantCode) {
+				t.Fatalf("got %d %s, want %d with %s", rec.Code, rec.Body.String(), tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+
+	t.Run("forwards the validated version", func(t *testing.T) {
+		var upstream map[string]any
+		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&upstream); err != nil {
+				t.Errorf("worker request is not JSON: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"0.2.0","fields":{}}`))
+		}))
+		defer worker.Close()
+		mux := NewMuxWithConfig(APIConfig{
+			CatalogRoot: "../../rulepacks",
+			Worker:      PacketWorkerConfig{URL: worker.URL, AuthToken: secret, SendVersion: true},
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, packetRequestJSON(body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+		}
+		if got, _ := upstream["version"].(string); got != "0.2.0" {
+			t.Fatalf("worker was sent version %q, want 0.2.0", got)
+		}
+	})
+
+	// During a rolling upgrade an upgraded API can face a worker built before the
+	// version field existed. Such a worker rejects unknown JSON fields, so the
+	// field is only sent once the fleet has been upgraded.
+	t.Run("version field is opt-in", func(t *testing.T) {
+		var upstream map[string]any
+		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&upstream); err != nil {
+				t.Errorf("worker request is not JSON: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"fields":{}}`))
+		}))
+		defer worker.Close()
+		mux := NewMuxWithConfig(APIConfig{
+			CatalogRoot: "../../rulepacks",
+			Worker:      PacketWorkerConfig{URL: worker.URL, AuthToken: secret},
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, packetRequestJSON(body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+		}
+		if _, sent := upstream["version"]; sent {
+			t.Fatalf("worker was sent a version field without opting in: %v", upstream)
+		}
+	})
+
+	t.Run("response version is only checked when one was requested", func(t *testing.T) {
+		worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"9.9.9","fields":{}}`))
+		}))
+		defer worker.Close()
+		mux := NewMuxWithConfig(APIConfig{
+			CatalogRoot: "../../rulepacks",
+			Worker:      PacketWorkerConfig{URL: worker.URL, AuthToken: secret},
+		})
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, packetRequestJSON(body))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}

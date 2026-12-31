@@ -370,3 +370,42 @@ func TestHintDistanceCountsLeapDay(t *testing.T) {
 		t.Fatalf("expected a distance of 2 days, got %+v", got)
 	}
 }
+
+func TestTypedMoneyHints(t *testing.T) {
+	rp := sampleRulepack()
+	cap := Money{Amount: 800000, Currency: "INR"}
+	rp.Parameters[0].Values[0].Value = cap
+	for _, income := range []any{Money{800001, "INR"}, map[string]any{"amount": 800001, "currency": "INR"}} {
+		dec, err := Evaluate(rp, Inputs{"annual_family_income": income, "enrolled": true, "dob": "2007-01-01"}, "2026-06-01", Options{IncludeHints: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(dec.Hints) != 1 || dec.Hints[0].Value != cap || dec.Hints[0].Change != "at_most" {
+			t.Fatalf("want typed cap, got %+v", dec.Hints)
+		}
+	}
+}
+
+func TestMoneyHintCurrencies(t *testing.T) {
+	spec := InputSpec{ID: "income", Type: "money", Currency: "INR"}
+	inr := Money{100, "INR"}
+	usd := Money{100, "USD"}
+	if currentEquals(inr, usd) || currentEquals(inr, 100) || currentEquals(100, inr) || !currentEquals(inr, &inr) {
+		t.Fatal("money equality lost currency or type")
+	}
+	if !hintDistance(spec, inr, usd).overflow {
+		t.Fatal("ranked different currencies")
+	}
+	d := hintDistance(spec, inr, Money{107, "INR"})
+	if d.overflow || CompareDecimal(d.value, decimalFromInt(7)) != 0 {
+		t.Fatalf("want distance 7, got %+v", d)
+	}
+	c := buildHintCandidates(spec, Inputs{}, []Decimal{decimalFromInt(100)}, nil)
+	byChange := map[string]any{}
+	for _, candidate := range c {
+		byChange[candidate.change] = candidate.val
+	}
+	if len(c) != 2 || byChange["at_most"] != inr || byChange["at_least"] != (Money{101, "INR"}) {
+		t.Fatalf("unexpected declared currency candidates: %+v", c)
+	}
+}
