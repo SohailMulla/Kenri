@@ -271,6 +271,17 @@ func NewRateLimiterWithWindow(
 	}
 }
 
+// windowResetSeconds is the ceiling of the limiter window. The fallback returns
+// below reuse it so a sub-second window never reports a zero reset, which would
+// tell a client to retry immediately.
+func (rl *RateLimiter) windowResetSeconds() int {
+	secs := int(math.Ceil(rl.window.Seconds()))
+	if secs < 0 {
+		return 0
+	}
+	return secs
+}
+
 func (rl *RateLimiter) Allow(ip string) bool {
 	allowed, _, _ := rl.AllowWithInfo(ip)
 	return allowed
@@ -295,7 +306,7 @@ func (rl *RateLimiter) AllowWithInfo(ip string) (allowed bool, remaining int, re
 	}
 
 	if rl.limit <= 0 {
-		return false, 0, int(rl.window.Seconds())
+		return false, 0, rl.windowResetSeconds()
 	}
 
 	bucket, exists := rl.buckets[ip]
@@ -309,7 +320,7 @@ func (rl *RateLimiter) AllowWithInfo(ip string) (allowed bool, remaining int, re
 				}
 			}
 			if len(rl.buckets) >= rl.maxBuckets {
-				return false, 0, int(rl.window.Seconds())
+				return false, 0, rl.windowResetSeconds()
 			}
 		}
 		bucket = rateLimitBucket{expiresAt: now.Add(rl.window)}

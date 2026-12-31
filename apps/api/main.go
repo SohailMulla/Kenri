@@ -257,16 +257,29 @@ func loadSchemeIndex(root string) (*engine.SchemeIndex, error) {
 }
 
 func workerConfigFromEnv() (PacketWorkerConfig, error) {
+	return readWorkerConfig(true)
+}
+
+// readWorkerConfig builds the worker configuration from the environment. With
+// strict set, an invalid timeout is an error, which is what the shipped startup
+// path wants. With strict clear, an invalid timeout keeps the valid worker URL
+// and token and falls back to the default timeout, so the convenience wrappers
+// do not silently disable the packet worker.
+func readWorkerConfig(strict bool) (PacketWorkerConfig, error) {
 	timeout := defaultWorkerTimeout
 	if raw := strings.TrimSpace(os.Getenv(workerTimeoutEnvVar)); raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
-			return PacketWorkerConfig{}, fmt.Errorf("invalid %s value %q: %w", workerTimeoutEnvVar, raw, err)
+			if strict {
+				return PacketWorkerConfig{}, fmt.Errorf("invalid %s value %q: %w", workerTimeoutEnvVar, raw, err)
+			}
+		} else if parsed <= 0 {
+			if strict {
+				return PacketWorkerConfig{}, fmt.Errorf("invalid %s value %q: must be positive", workerTimeoutEnvVar, raw)
+			}
+		} else {
+			timeout = parsed
 		}
-		if parsed <= 0 {
-			return PacketWorkerConfig{}, fmt.Errorf("invalid %s value %q: must be positive", workerTimeoutEnvVar, raw)
-		}
-		timeout = parsed
 	}
 	sendVersion := false
 	if raw := strings.TrimSpace(os.Getenv(workerVersionEnvVar)); raw != "" {
@@ -309,7 +322,9 @@ func NewMuxWithMetrics(metrics *Metrics, catalogRoot ...string) http.Handler {
 	if len(catalogRoot) > 0 && catalogRoot[0] != "" {
 		root = catalogRoot[0]
 	}
-	worker, _ := workerConfigFromEnv()
+	// An invalid PACKET_WORKER_TIMEOUT must not throw away a valid worker URL
+	// and token here; main() keeps the fail-fast behaviour.
+	worker, _ := readWorkerConfig(false)
 	return NewMuxWithConfig(APIConfig{
 		CatalogRoot: root,
 		Metrics:     metrics,

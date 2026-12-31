@@ -143,13 +143,11 @@ criteria: []
 		t.Fatal(err)
 	}
 	schemePath := filepath.Join(dir, "scheme.yaml")
-	if err := os.WriteFile(schemePath, []byte("id: in.example.broken\n"), 0o644); err != nil {
+	// A directory named scheme.yaml makes the read fail for every user, root
+	// included, where chmod(000) on a readable file would not.
+	if err := os.Mkdir(schemePath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(schemePath, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(schemePath, 0o644) })
 
 	if _, _, err := loadCatalogAndIndex(root); err == nil {
 		t.Fatal("expected an unreadable scheme.yaml to fail the catalog load")
@@ -199,5 +197,57 @@ func TestCORSPreflightAllowsRequestIDHeader(t *testing.T) {
 	allowed := rec.Header().Get("Access-Control-Allow-Headers")
 	if !strings.Contains(allowed, "X-Request-Id") {
 		t.Fatalf("Access-Control-Allow-Headers = %q, want it to include X-Request-Id", allowed)
+	}
+}
+
+// The fallback returns in AllowWithInfo reuse the window, so a sub-second window
+// must still report at least one second instead of Retry-After: 0.
+func TestRateLimitFallbackResetsCeil(t *testing.T) {
+	noLimit := NewRateLimiterWithWindow(0, 500*time.Millisecond)
+	allowed, _, reset := noLimit.AllowWithInfo("203.0.113.10")
+	if allowed {
+		t.Fatal("a non-positive limit must not allow requests")
+	}
+	if reset != 1 {
+		t.Fatalf("non-positive limit: reset = %d, want 1", reset)
+	}
+
+	full := NewRateLimiterWithWindow(1, 500*time.Millisecond)
+	full.maxBuckets = 1
+	if allowed, _, _ := full.AllowWithInfo("203.0.113.11"); !allowed {
+		t.Fatal("first client should be allowed")
+	}
+	allowed, _, reset = full.AllowWithInfo("203.0.113.12")
+	if allowed {
+		t.Fatal("a full bucket map must fail closed for new clients")
+	}
+	if reset != 1 {
+		t.Fatalf("full bucket map: reset = %d, want 1", reset)
+	}
+}
+
+// A bad PACKET_WORKER_TIMEOUT keeps the strict error on the startup path but
+// must not throw away a valid worker URL and token on the wrapper path.
+func TestWorkerConfigKeepsURLAndTokenWhenTimeoutInvalid(t *testing.T) {
+	t.Setenv(workerURLEnvVar, "https://worker.example")
+	t.Setenv(workerAuthEnvVar, "token-123")
+	t.Setenv(workerTimeoutEnvVar, "nope")
+
+	if _, err := workerConfigFromEnv(); err == nil {
+		t.Fatal("strict parsing must reject an invalid timeout")
+	}
+
+	cfg, err := readWorkerConfig(false)
+	if err != nil {
+		t.Fatalf("non-strict parsing returned an error: %v", err)
+	}
+	if cfg.URL != "https://worker.example" {
+		t.Fatalf("URL = %q, want the valid worker URL", cfg.URL)
+	}
+	if cfg.AuthToken != "token-123" {
+		t.Fatalf("AuthToken = %q, want the valid token", cfg.AuthToken)
+	}
+	if cfg.Timeout != defaultWorkerTimeout {
+		t.Fatalf("Timeout = %v, want the default %v", cfg.Timeout, defaultWorkerTimeout)
 	}
 }
