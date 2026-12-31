@@ -681,6 +681,7 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 		upstreamPayload, err := json.Marshal(map[string]any{
 			"template": schemeID + ".json",
 			"data":     inputs,
+			"version":  version, // the worker must render this version, not whichever one it has
 		})
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "packet_render_failed", "unable to prepare packet request")
@@ -733,6 +734,18 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 			case http.StatusUnprocessableEntity:
 				metrics.RecordPacketOutcome("error")
 				writeError(w, http.StatusUnprocessableEntity, "missing_required_field", "required packet field is missing")
+			case http.StatusBadRequest:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusBadRequest, "invalid_packet_request", "packet request was rejected")
+			case http.StatusRequestEntityTooLarge:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "packet request is too large")
+			case http.StatusConflict:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusBadGateway, "packet_version_mismatch", "packet service has a different version")
+			case http.StatusServiceUnavailable:
+				metrics.RecordPacketOutcome("error")
+				writeError(w, http.StatusServiceUnavailable, "packet_service_unavailable", "packet generation service is unavailable")
 			case http.StatusUnauthorized, http.StatusForbidden:
 				metrics.RecordPacketOutcome("error")
 				writeError(w, http.StatusBadGateway, "packet_worker_error", "packet generation service unavailable")
@@ -753,6 +766,11 @@ func NewMuxWithConfig(cfg APIConfig) http.Handler {
 		if err := json.Unmarshal(rawBody, &rendered); err != nil {
 			metrics.RecordPacketOutcome("error")
 			writeError(w, http.StatusBadGateway, "packet_worker_error", "invalid response from packet service")
+			return
+		}
+		if got, _ := rendered["version"].(string); got != version {
+			metrics.RecordPacketOutcome("error")
+			writeError(w, http.StatusBadGateway, "packet_version_mismatch", "packet service returned a different version")
 			return
 		}
 		metrics.RecordPacketOutcome("ok")
