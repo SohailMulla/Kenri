@@ -254,9 +254,13 @@ async function unwrapRawDEK(wrappingKey, slot, expectedKdf, version) {
   return new Uint8Array(rawBuf);
 }
 
-async function decryptDualData(rawDEK, data, version) {
+async function decryptDualData(rawDEK, data, version, options = {}) {
   if (!data || typeof data !== 'object') {
     throw new Error('Invalid dual-slot vault data.');
+  }
+  // A v3 envelope carries no AAD; require the same explicit opt-in as legacy v1.
+  if (version === VAULT_VERSION_DUAL && !options?.allowLegacyV3) {
+    throw new Error('Legacy v3 vault envelope lacks AAD; pass { allowLegacyV3: true } to decrypt.');
   }
   const nonce = decodeExactBase64(data.nonce, 'nonce', NONCE_BYTES);
   const ciphertext = decodeExactBase64(data.ciphertext, 'ciphertext', null);
@@ -317,18 +321,30 @@ export async function encryptVaultDualSlot(profileObj, { passphrase, prfOutputBy
   };
 }
 
-export async function decryptVaultDualSlotWithPassphrase(passphrase, envelope) {
+// assertPassphraseSlot checks the slot before the 600k-iteration derivation, so a
+// malformed envelope fails at once instead of after a minute of PBKDF2.
+function assertPassphraseSlot(slot) {
+  if (!slot || typeof slot !== 'object' || slot.kdf !== 'PBKDF2-HMAC-SHA256') {
+    throw new Error('Invalid vault key slot.');
+  }
+  if (!Number.isInteger(slot.iterations) || slot.iterations < MIN_PBKDF2_ITERATIONS) {
+    throw new Error(`PBKDF2 iterations must be an integer >= ${MIN_PBKDF2_ITERATIONS}`);
+  }
+}
+
+export async function decryptVaultDualSlotWithPassphrase(passphrase, envelope, options = {}) {
   if (!envelope || !assertSupportedDualVersion(envelope.version) || !envelope.slots?.passphrase) {
     throw new Error('Vault does not contain a valid passphrase slot.');
   }
   const slot = envelope.slots.passphrase;
+  assertPassphraseSlot(slot);
   const salt = decodeExactBase64(slot.salt, 'salt', SALT_BYTES);
   const key = await deriveVaultKey(passphrase, salt, slot.iterations);
   const rawDEK = await unwrapRawDEK(key, slot, 'PBKDF2-HMAC-SHA256', envelope.version);
-  return decryptDualData(rawDEK, envelope.data, envelope.version);
+  return decryptDualData(rawDEK, envelope.data, envelope.version, options);
 }
 
-export async function decryptVaultDualSlotWithPRF(prfOutputBytes, envelope) {
+export async function decryptVaultDualSlotWithPRF(prfOutputBytes, envelope, options = {}) {
   if (!envelope || !assertSupportedDualVersion(envelope.version) || !envelope.slots?.prf) {
     throw new Error('Vault does not contain a valid passkey PRF slot.');
   }
@@ -336,5 +352,5 @@ export async function decryptVaultDualSlotWithPRF(prfOutputBytes, envelope) {
   const salt = decodeExactBase64(slot.salt, 'salt', SALT_BYTES);
   const key = await deriveVaultKeyFromPRF(prfOutputBytes, salt);
   const rawDEK = await unwrapRawDEK(key, slot, 'HKDF-SHA256-PRF', envelope.version);
-  return decryptDualData(rawDEK, envelope.data, envelope.version);
+  return decryptDualData(rawDEK, envelope.data, envelope.version, options);
 }
