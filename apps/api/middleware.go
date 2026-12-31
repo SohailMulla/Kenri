@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -314,7 +315,9 @@ func (rl *RateLimiter) AllowWithInfo(ip string) (allowed bool, remaining int, re
 		bucket = rateLimitBucket{expiresAt: now.Add(rl.window)}
 	}
 
-	reset := int(bucket.expiresAt.Sub(now).Seconds())
+	// Round up: with one second left, "0" would tell a client to retry
+	// immediately and disagree with the Retry-After header on a 429.
+	reset := int(math.Ceil(bucket.expiresAt.Sub(now).Seconds()))
 	if reset < 0 {
 		reset = 0
 	}
@@ -583,6 +586,12 @@ func wrapWithMiddleware(
 			// the logging defer so it runs first and the log sees status 500.
 			defer func() {
 				if recovered := recover(); recovered != nil {
+					// http.ErrAbortHandler is how a handler aborts a response on
+					// purpose; net/http expects it to propagate, not to become a
+					// JSON 500.
+					if recovered == http.ErrAbortHandler {
+						panic(recovered)
+					}
 					if m != nil {
 						m.Panics.Add(1)
 					}
@@ -615,15 +624,10 @@ func wrapWithMiddleware(
 						}
 					}
 
-					seconds := rl.window / time.Second
-
-					if rl.window%time.Second != 0 {
-						seconds++
-					}
-
+					// Same value as X-RateLimit-Reset, so the two headers agree.
 					recorder.Header().Set(
 						"Retry-After",
-						fmt.Sprintf("%d", seconds),
+						fmt.Sprintf("%d", reset),
 					)
 
 					writeError(
@@ -852,7 +856,7 @@ func WithCORSPreflight(next http.Handler, allowedOrigins []string) http.Handler 
 			return
 		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Request-Id")
 		w.Header().Set("Access-Control-Max-Age", "600")
 		w.WriteHeader(http.StatusNoContent)
 	})
